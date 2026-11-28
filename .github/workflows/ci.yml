@@ -1,0 +1,38 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: jobqueue
+          POSTGRES_PASSWORD: jobqueue
+          POSTGRES_DB: jobqueue
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U jobqueue -d jobqueue"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://jobqueue:jobqueue@localhost:5433/jobqueue?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Apply database migrations
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction \
+            -f migrations/0001_init.sql -f migrations/0002_completion_metrics.sql
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...

@@ -26,20 +26,25 @@ import (
 )
 
 // testPool returns a shared pgxpool connected to the test database.
-// It skips the test if DATABASE_URL is unset (CI without Postgres).
+// An explicitly configured database must be reachable.
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
+	configured := dsn != ""
+	if !configured {
 		dsn = "postgres://jobqueue:jobqueue@localhost:5433/jobqueue?sslmode=disable"
 	}
 	ctx := context.Background()
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
-		t.Skipf("skipping integration test: cannot create pool: %v", err)
+		t.Fatalf("create test pool: %v", err)
 	}
 	if err := pool.Ping(ctx); err != nil {
-		t.Skipf("skipping integration test: cannot ping postgres: %v", err)
+		pool.Close()
+		if configured {
+			t.Fatalf("ping configured test database: %v", err)
+		}
+		t.Skipf("skipping integration test: cannot ping local postgres: %v", err)
 	}
 	t.Cleanup(func() { pool.Close() })
 	return pool
@@ -130,6 +135,11 @@ func TestComplete(t *testing.T) {
 	})
 	j, _ := Claim(ctx, pool, queue, "worker-test")
 
+	before, err := CompletedTotal(ctx, pool)
+	if err != nil {
+		t.Fatalf("read completion counter: %v", err)
+	}
+
 	// Complete with correct lock_version.
 	if err := Complete(ctx, pool, j.ID, j.LockVersion); err != nil {
 		t.Fatalf("Complete: %v", err)
@@ -137,12 +147,21 @@ func TestComplete(t *testing.T) {
 
 	// Verify status in DB.
 	var status string
-	err := pool.QueryRow(ctx, `SELECT status FROM jobs WHERE id = $1`, id).Scan(&status)
+	err = pool.QueryRow(ctx, `SELECT status FROM jobs WHERE id = $1`, id).Scan(&status)
 	if err != nil {
 		t.Fatalf("query status: %v", err)
 	}
 	if status != "done" {
 		t.Errorf("job status = %q, want %q", status, "done")
+	}
+
+	// A repeated completion leaves the counter unchanged.
+	if err := Complete(ctx, pool, j.ID, j.LockVersion); err != nil {
+		t.Fatalf("repeat Complete: %v", err)
+	}
+	after, err := CompletedTotal(ctx, pool)
+	if err != nil || after != before+1 {
+		t.Fatalf("completion counter = %d, want %d (error: %v)", after, before+1, err)
 	}
 }
 
@@ -283,8 +302,9 @@ func TestReaper(t *testing.T) {
 	ctx := context.Background()
 
 	Enqueue(ctx, pool, EnqueueParams{
-		QueueName: queue,
-		Payload:   []byte(`{"action":"test_reaper"}`),
+		QueueName:   queue,
+		Payload:     []byte(`{"action":"test_reaper"}`),
+		MaxAttempts: 2,
 	})
 
 	// Claim the job.
@@ -305,6 +325,17 @@ func TestReaper(t *testing.T) {
 	}
 	if reaped != 1 {
 		t.Errorf("Reap returned %d, want 1", reaped)
+	}
+
+	if err := Fail(ctx, pool, j, errors.New("stale worker failure")); err != nil {
+		t.Fatalf("stale Fail: %v", err)
+	}
+	recovered, err := GetByID(ctx, pool, j.ID)
+	if err != nil || recovered == nil {
+		t.Fatalf("get recovered job: %v", err)
+	}
+	if recovered.LockVersion != j.LockVersion+1 || recovered.LastError == nil || *recovered.LastError != "worker heartbeat expired" {
+		t.Fatalf("stale worker changed recovered job: %+v", recovered)
 	}
 
 	// Job should be back to 'pending'.
@@ -331,6 +362,19 @@ func TestReaper(t *testing.T) {
 	}
 	if j2.ID != j.ID {
 		t.Errorf("re-claimed job ID = %d, want %d", j2.ID, j.ID)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		UPDATE jobs SET last_heartbeat = now() - interval '2 minutes'
+		WHERE id = $1`, j2.ID); err != nil {
+		t.Fatalf("expire final claim: %v", err)
+	}
+	if n, err := Reap(ctx, pool, 30*time.Second); n != 1 || err != nil {
+		t.Fatalf("reap final claim = %d, want 1 (error: %v)", n, err)
+	}
+	exhausted, err := GetByID(ctx, pool, j2.ID)
+	if err != nil || exhausted == nil || exhausted.Status != "dead" {
+		t.Fatalf("exhausted job = %+v, want dead (error: %v)", exhausted, err)
 	}
 }
 
@@ -442,9 +486,9 @@ func TestConcurrentClaims_ZeroDuplicates(t *testing.T) {
 
 	// Race to claim with multiple workers.
 	var (
-		mu       sync.Mutex
-		claimed  = make(map[int64]string) // jobID → workerID
-		wg       sync.WaitGroup
+		mu      sync.Mutex
+		claimed = make(map[int64]string) // jobID → workerID
+		wg      sync.WaitGroup
 	)
 
 	for w := range workerCount {

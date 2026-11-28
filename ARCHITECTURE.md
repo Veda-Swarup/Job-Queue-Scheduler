@@ -19,7 +19,7 @@ flowchart LR
 - `internal/db/db.go` reads `DATABASE_URL`, constructs a pgx pool, and pings PostgreSQL. Its fallback is localhost port **5432**; Compose publishes PostgreSQL 16 at **5433**, so set the environment variable explicitly.
 - `cmd/bench/main.go` exercises queue operations directly with a concurrency sweep. It deletes the selected queue at the beginning of each round; it does not measure the simulated worker handler.
 
-See [README.md](README.md) for runnable commands and configuration defaults. Schema creation is manual through [migrations/0001_init.sql](migrations/0001_init.sql).
+See [README.md](README.md) for runnable commands and configuration defaults. Compose applies the SQL migrations before starting the API and workers.
 
 ## Job storage
 
@@ -38,7 +38,7 @@ The `jobs` table retains pending, running, completed, and dead jobs in one place
 | `locked_by` | Worker slot identifier, usually `process-id#slot`. |
 | `locked_at` | Claim timestamp. |
 | `last_heartbeat` | Liveness timestamp initialized on claim and refreshed during execution. |
-| `lock_version` | Integer generation incremented on claim. Used to guard worker writes. |
+| `lock_version` | Integer generation incremented on claim and recovery. Used to guard worker writes. |
 | `last_error` | Most recent failure text. |
 | `created_at` | Submission timestamp. |
 
@@ -89,7 +89,8 @@ stateDiagram-v2
     running --> done: complete
     running --> pending: fail with attempts remaining / backoff
     running --> dead: fail with attempts exhausted
-    running --> pending: stale heartbeat / reap
+    running --> pending: stale heartbeat / attempts remaining
+    running --> dead: stale heartbeat / attempts exhausted
     dead --> pending: replay / reset attempts
 ```
 
@@ -106,13 +107,9 @@ Replay updates the same dead row rather than inserting another job. It resets `a
 
 ## Heartbeats, recovery, and correctness limits
 
-Each executing job refreshes its heartbeat every 10 seconds by default. Every worker process scans every 15 seconds for running jobs whose heartbeat is older than 45 seconds. Recovery resets them to pending and clears the owner and claim timestamp. The reaper scans **all queues**, regardless of the worker's `-queue` flag. Multiple reapers can run because recovered rows no longer satisfy the running-state predicate.
+Each executing job refreshes its heartbeat every 10 seconds by default. Every worker process scans all queues every 15 seconds for running jobs whose heartbeat is older than 45 seconds. Recovery clears the owner and claim timestamp, increments the fencing token, and returns the job to pending or moves it to the dead-letter queue if its attempt budget is exhausted. Multiple reapers can run because recovered rows no longer match the running-state predicate.
 
-Completion and heartbeat require matching `id`, `lock_version`, and `status = 'running'`. Failure requires matching ID and generation, but **does not check running status**. These operations do not inspect affected-row counts: an ignored stale write returns no error and can still be logged or counted as successful by the worker.
-
-Crucially, **reaping does not increment `lock_version`**. Only a subsequent claim increments it. A stale completion is rejected while a reaped row is pending, and older generations are rejected after a new claim, but a stale `Fail` can still modify the pending row before that claim. The generation guard therefore has an ownership gap; it is not a complete lease or fencing protocol. Stronger recovery would invalidate the generation on reap, consistently require running ownership, and report rejected writes.
-
-The retry limit is enforced only when a handler reports failure. Repeated crashes and reclaims can increase `attempts` beyond `max_attempts` without sending a job to `dead`.
+Completion, failure, and heartbeat updates require matching job ID, fencing token, and running status. A stale worker write is a no-op, including between recovery and the next claim. These functions return no error for a rejected write, so worker logs and local shutdown statistics can still count it. The database-backed completion metric counts committed status transitions.
 
 Execution is at least once under recovery: an old handler can continue after its heartbeat is considered stale while another worker executes the recovered job. Database generation checks do not fence external side effects such as sending email or charging a payment. Real handlers need idempotency keys or transactional coordination appropriate to their destination.
 
@@ -122,10 +119,10 @@ SIGINT and SIGTERM cancel a shared context and stop further polling. The main go
 
 ## Observability and deployment boundaries
 
-`/stats` counts all stored jobs by status, optionally filtered by queue. `/metrics` exposes the same status counts, an enqueue counter local to that API process (reset on restart), running-job counts by worker slot, and the number of slots currently holding jobs. The active-worker metric is not a count of all live worker processes, and a stale running row can appear active until recovery. Metrics queries are separate reads and are not a single consistent snapshot.
+`/stats` counts all stored jobs by status, optionally filtered by queue. `/metrics` exposes the same status counts, an enqueue counter local to that API process (reset on restart), running-job counts by worker slot, the number of slots currently holding jobs, and a durable completion counter. A PostgreSQL trigger increments the counter in the same transaction that moves a job to done, spreading writes across 64 rows. The active-worker metric is not a count of all live worker processes, and a stale running row can appear active until recovery. Metrics queries are separate reads and are not a single consistent snapshot.
 
-The local Compose setup supplies PostgreSQL 16, demonstration credentials, a healthcheck, and a named persistent volume. The API and workers run on the host. `docker compose down` retains the volume; removing the volume deletes queue data.
+The local Compose setup supplies PostgreSQL 16, demonstration credentials, a healthcheck, and a named persistent volume. The API and worker containers share a multi-stage build, and Compose starts two workers by default. `docker compose down` retains the volume; removing the volume deletes queue data.
 
-There is no authentication, authorization, TLS termination, request-size limit, configured HTTP timeouts, automated migration runner, or data retention. Payloads are written to worker logs. Database credentials, network exposure, logging policy, idempotent handlers, ownership hardening, and shutdown behavior need attention before production use.
+There is no authentication, authorization, TLS termination, request-size limit, configured HTTP timeouts, or data retention. Payloads are written to worker logs. Database credentials, network exposure, logging policy, idempotent handlers, ownership hardening, and shutdown behavior need attention before production use.
 
 PostgreSQL keeps the infrastructure small and makes queue state easy to inspect with SQL. Polling adds idle query load and pickup latency; status changes create database write and vacuum work. Capacity depends on the workload and deployment, so benchmark results should describe their environment rather than imply a fixed PostgreSQL throughput ceiling.

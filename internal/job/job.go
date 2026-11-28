@@ -188,7 +188,8 @@ func Fail(ctx context.Context, pool *pgxpool.Pool, j *Job, jobErr error) error {
 			SET    status     = 'dead',
 			       last_error = $1
 			WHERE  id           = $2
-			  AND  lock_version = $3`,
+			  AND  lock_version = $3
+			  AND  status       = 'running'`,
 			errMsg, j.ID, j.LockVersion,
 		)
 		return err
@@ -214,23 +215,26 @@ func Fail(ctx context.Context, pool *pgxpool.Pool, j *Job, jobErr error) error {
 		       locked_by  = NULL,
 		       locked_at  = NULL
 		WHERE  id           = $3
-		  AND  lock_version = $4`,
+		  AND  lock_version = $4
+		  AND  status       = 'running'`,
 		retryAt, errMsg, j.ID, j.LockVersion,
 	)
 	return err
 }
 
-// Reap finds jobs stuck in 'running' whose heartbeat has gone stale (the
-// worker holding them likely crashed) and resets them to 'pending'.
+// Reap invalidates stale claims and returns jobs with attempts remaining to
+// pending. Jobs that have exhausted their attempts enter the dead-letter queue.
 // Running the same UPDATE on multiple worker processes simultaneously is safe —
 // once one process's update lands, the row no longer matches the WHERE clause
 // for any subsequent process. No leader election needed. Step 6.
 func Reap(ctx context.Context, pool *pgxpool.Pool, staleAfter time.Duration) (int64, error) {
 	tag, err := pool.Exec(ctx, `
 		UPDATE jobs
-		SET    status    = 'pending',
-		       locked_by = NULL,
-		       locked_at = NULL
+		SET    status       = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
+		       last_error   = 'worker heartbeat expired',
+		       lock_version = lock_version + 1,
+		       locked_by    = NULL,
+		       locked_at    = NULL
 		WHERE  status         = 'running'
 		  AND  last_heartbeat < now() - $1::interval`,
 		staleAfter.String(),
@@ -336,6 +340,14 @@ func ReplayDead(ctx context.Context, pool *pgxpool.Pool, id int64) (int64, error
 		return 0, fmt.Errorf("replay job %d: %w", id, err)
 	}
 	return jobID, nil
+}
+
+// CompletedTotal counts committed completions since the metrics migration.
+func CompletedTotal(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
+	var total int64
+	err := pool.QueryRow(ctx, `
+		SELECT COALESCE(SUM(total), 0)::bigint FROM job_completion_counts`).Scan(&total)
+	return total, err
 }
 
 // WorkerUtilization returns a map of worker_id → number of jobs currently

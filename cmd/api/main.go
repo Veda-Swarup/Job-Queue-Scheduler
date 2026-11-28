@@ -124,6 +124,12 @@ func main() {
 			return
 		}
 
+		completed, err := job.CompletedTotal(r.Context(), pool)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("metrics: %v", err), http.StatusInternalServerError)
+			return
+		}
+
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 
 		var b strings.Builder
@@ -140,6 +146,10 @@ func main() {
 		b.WriteString("# HELP jqs_enqueued_total Total jobs enqueued since API start.\n")
 		b.WriteString("# TYPE jqs_enqueued_total counter\n")
 		fmt.Fprintf(&b, "jqs_enqueued_total %d\n", enqueueCounter.Load())
+
+		b.WriteString("# HELP jqs_completed_total Total committed job completions since the metrics migration.\n")
+		b.WriteString("# TYPE jqs_completed_total counter\n")
+		fmt.Fprintf(&b, "jqs_completed_total %d\n", completed)
 
 		// Worker utilization: running jobs per worker goroutine.
 		b.WriteString("# HELP jqs_worker_active_jobs Number of jobs currently being processed by each worker.\n")
@@ -224,4 +234,3 @@ func main() {
 		log.Fatalf("server: %v", err)
 	}
 }
-

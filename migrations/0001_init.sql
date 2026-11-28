@@ -1,4 +1,4 @@
-CREATE TABLE jobs (
+CREATE TABLE IF NOT EXISTS jobs (
     id BIGSERIAL PRIMARY KEY,
     queue_name TEXT NOT NULL DEFAULT 'default',
     payload JSONB NOT NULL,
@@ -15,5 +15,5 @@ CREATE TABLE jobs (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE INDEX idx_jobs_claimable ON jobs (queue_name, priority DESC, run_at)
+CREATE INDEX IF NOT EXISTS idx_jobs_claimable ON jobs (queue_name, priority DESC, run_at)
 WHERE status = 'pending';
