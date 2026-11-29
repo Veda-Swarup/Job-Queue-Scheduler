@@ -6,23 +6,14 @@ This is a learning/demo project. The worker simulates work for roughly 50–2,00
 
 ## Quick start
 
-Requires Go 1.26.5 or newer (see `go.mod`), Docker with Compose, and curl. Run these commands from the repository root:
+Requires Docker with Compose and curl. Start PostgreSQL, apply the schema, and launch the API and two worker containers from the repository root.
 
 ```sh
-docker compose up -d --wait
-export DATABASE_URL='postgres://jobqueue:jobqueue@localhost:5433/jobqueue?sslmode=disable'
-docker compose exec -T postgres psql -U jobqueue -d jobqueue -v ON_ERROR_STOP=1 < migrations/0001_init.sql
-go run ./cmd/api
+docker compose up -d --build --wait
+docker compose logs -f worker
 ```
 
-Apply the initial migration once per fresh database; it is not idempotent. Migrations are manual and are not run by Compose or the binaries. The explicit `DATABASE_URL` is required for this setup: Compose exposes port **5433**, while the application fallback uses **5432**. `.env` files are not automatically loaded by the Go programs.
-
-In another terminal, export the same `DATABASE_URL` and start a worker:
-
-```sh
-export DATABASE_URL='postgres://jobqueue:jobqueue@localhost:5433/jobqueue?sslmode=disable'
-go run ./cmd/worker -id=w1 -queue=default -concurrency=4
-```
+Set the number of worker containers with `docker compose up -d --scale worker=4`. The API is on port 8080 and PostgreSQL is on port 5433. Compose applies both migrations before starting the API and workers, including on existing development volumes.
 
 Submit a job and inspect queue counts:
 
@@ -45,7 +36,7 @@ The server listens on `:8080`.
 | POST | `/enqueue` | Submit JSON containing `payload`; returns `{"id":123}`. |
 | GET | `/jobs/{id}` | Inspect a job; returns 404 if absent. |
 | GET | `/stats?queue=default` | Counts by status; omit `queue` for all queues. |
-| GET | `/metrics` | Prometheus text metrics for status counts and active worker slots. |
+| GET | `/metrics` | Prometheus text metrics for status counts, completed jobs, and active worker slots. |
 | POST | `/replay` | Body `{"id":123}` resets a dead job in place; 404 if absent or not dead. |
 
 Enqueue options: `queue` defaults to `default`, `priority` defaults to `0` (higher runs first), `run_at` is an optional RFC 3339 timestamp, and a positive `max_attempts` overrides the default of `5`. Omitted `run_at` means immediately eligible. Enqueue and replay return HTTP 200 on success.
@@ -77,7 +68,19 @@ go build ./...
 go test -v -count=1 ./...
 ```
 
-Integration tests require a reachable, migrated PostgreSQL database. They use `DATABASE_URL`, falling back to localhost port 5433, and **skip** when they cannot connect. Check verbose output for skips before treating a green test run as database validation. Use a disposable development database: tests create and delete queue rows, and reaper tests operate across queues, so stop other workers first.
+GitHub Actions runs the build, `go vet`, and race-enabled tests against PostgreSQL on pushes and pull requests. To run those checks against a disposable local Compose database, start only PostgreSQL and apply the migrations first.
+
+```sh
+docker compose up -d --wait postgres
+docker compose run --rm migrate
+export DATABASE_URL='postgres://jobqueue:jobqueue@localhost:5433/jobqueue?sslmode=disable'
+go vet ./...
+go test -race -count=1 ./...
+```
+
+Stop any existing workers before running database tests. Without `DATABASE_URL`, tests try the local Compose address and skip if it is unreachable. An explicit `DATABASE_URL` makes connection errors fail the tests.
+
+Use `rate(jqs_completed_total[5m])` to track completions per second in Prometheus. The counter starts when the completion metrics migration is applied and persists across API and worker restarts.
 
 The benchmark measures database queue operations rather than the simulated worker handler:
 
@@ -94,7 +97,7 @@ Each benchmark round deletes existing jobs in its selected queue. Run against a 
 - `cmd/bench`: concurrency benchmark.
 - `internal/job`: SQL operations and queue tests.
 - `internal/db`: shared connection-pool setup.
-- `migrations`: initial schema and partial claim index.
+- `migrations`: schema, partial claim index, and completion counter.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for state transitions, SQL coordination, and correctness limits.
 

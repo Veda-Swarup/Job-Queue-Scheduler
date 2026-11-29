@@ -1,3 +1,12 @@
+x-app: &app
+  image: jqs:local
+  build: .
+  environment:
+    DATABASE_URL: postgres://jobqueue:jobqueue@postgres:5432/jobqueue?sslmode=disable
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+
 services:
   postgres:
     image: postgres:16
@@ -11,10 +20,38 @@ services:
     volumes:
       - jobqueue-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U jobqueue"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "jobqueue", "-d", "jobqueue"]
       interval: 5s
       timeout: 3s
       retries: 5
+
+  migrate:
+    image: postgres:16
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./migrations:/migrations:ro
+    command:
+      - psql
+      - postgres://jobqueue:jobqueue@postgres:5432/jobqueue?sslmode=disable
+      - -v
+      - ON_ERROR_STOP=1
+      - --single-transaction
+      - -f
+      - /migrations/0001_init.sql
+      - -f
+      - /migrations/0002_completion_metrics.sql
+
+  api:
+    <<: *app
+    ports:
+      - "8080:8080"
+
+  worker:
+    <<: *app
+    command: ["/usr/local/bin/jqs-worker"]
+    scale: 2
 
 volumes:
   jobqueue-data:
